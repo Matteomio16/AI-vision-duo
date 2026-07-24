@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VisionDuo — Sessions</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0b0b0f; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 1.2rem; } h1 a { color: #7cf; text-decoration: none; font-size: .9rem; }
+  .session { background: #17171d; border-radius: 10px; padding: 12px 16px; margin: 10px 0; cursor: pointer; }
+  .session .meta { font-size: .8rem; color: #999; }
+  .session .summary { margin-top: 6px; font-size: .9rem; line-height: 1.4; }
+  .events { margin-top: 10px; border-top: 1px solid #333; padding-top: 8px; display: none; }
+  .ev { font-size: .85rem; padding: 2px 0; }
+  .ev.user { color: #9cf; } .ev.assistant { color: #dfd; } .ev.camera { color: #fa5; font-style: italic; }
+  .stats { font-size: .8rem; color: #999; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>Sessions <a href="/">← back to VisionDuo</a></h1>
+<div id="list">loading…</div>
+<script>
+const fmt = (t) => t ? new Date(t * 1000).toLocaleString() : "—";
+async function load() {
+  const sessions = await (await fetch("/api/sessions")).json();
+  const list = document.getElementById("list");
+  list.innerHTML = sessions.length ? "" : "no sessions yet";
+  for (const s of sessions) {
+    const el = document.createElement("div");
+    el.className = "session";
+    const dur = s.ended_at ? Math.round((s.ended_at - s.started_at) / 60 * 10) / 10 : "?";
+    el.innerHTML = `<div class="meta">#${s.id} · ${fmt(s.started_at)} · ${dur} min</div>
+      <div class="summary">${s.summary || "<i>no summary</i>"}</div>
+      <div class="events"></div>`;
+    el.onclick = async () => {
+      const box = el.querySelector(".events");
+      if (box.style.display === "block") { box.style.display = "none"; return; }
+      const d = await (await fetch(`/api/sessions/${s.id}`)).json();
+      const merged = [];
+      for (const e of d.events) {
+        const last = merged[merged.length - 1];
+        if (last && last.role === e.role && e.kind === "transcript") last.text += e.text;
+        else merged.push({ ...e });
+      }
+      box.innerHTML = merged.map((e) =>
+        `<div class="ev ${e.role}">${e.kind === "camera" ? "[camera " + e.text + "]" : e.role + ": " + e.text}</div>`
+      ).join("") + `<div class="stats">tokens in/out: ${d.stats.prompt_tokens} / ${d.stats.completion_tokens} · turns: ${d.stats.turns}</div>`;
+      box.style.display = "block";
+    };
+    list.appendChild(el);
+  }
+}
+load();
+</script>
+</body>
+</html>

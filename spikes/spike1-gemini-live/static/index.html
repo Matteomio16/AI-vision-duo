@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Spike 1 — Gemini Live probe</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  h1 { font-size: 1.1rem; margin: 0 0 8px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .col { flex: 1; min-width: 300px; }
+  video { width: 100%; max-width: 480px; border-radius: 8px; background: #000; }
+  button { padding: 10px 16px; font-size: 1rem; border-radius: 8px; border: 0; cursor: pointer; }
+  #connectBtn { background: #2c7; color: #000; font-weight: 600; }
+  #connectBtn.connected { background: #c44; color: #fff; }
+  select { padding: 6px; border-radius: 6px; }
+  #log, #transcript { background: #1c1c1c; border-radius: 8px; padding: 8px; height: 220px; overflow-y: auto; font-size: 0.8rem; white-space: pre-wrap; font-family: monospace; }
+  #metrics { background: #1c1c1c; border-radius: 8px; padding: 8px; font-size: 0.85rem; }
+  .m { display: flex; justify-content: space-between; padding: 1px 0; }
+  .m span:last-child { font-weight: 600; color: #7cf; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 10px; background: #333; }
+  .warn { color: #fa5; }
+  details { margin: 8px 0; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<h1>Spike 1 — Gemini Live probe <span id="status" class="badge">idle</span></h1>
+
+<div class="controls">
+  <button id="connectBtn">Connect</button>
+  <label>Video: <select id="fpsSel">
+    <option value="0">off (audio only)</option>
+    <option value="0.5">0.5 FPS</option>
+    <option value="1" selected>1 FPS</option>
+  </select></label>
+  <label>Size: <select id="sizeSel">
+    <option value="480">640×480</option>
+    <option value="768" selected>768 long edge</option>
+    <option value="1024">1024 long edge</option>
+  </select></label>
+  <button id="dlBtn">Download metrics JSON</button>
+</div>
+
+<div class="row">
+  <div class="col">
+    <video id="preview" autoplay muted playsinline></video>
+    <div id="metrics"></div>
+  </div>
+  <div class="col">
+    <b>Transcript</b>
+    <div id="transcript"></div>
+    <b>Event log</b>
+    <div id="log"></div>
+  </div>
+</div>
+
+<details>
+  <summary>Test script (run identically in every config)</summary>
+  1. "What am I looking at right now?"<br>
+  2. "How many [objects] can you see?" (count something specific)<br>
+  3. "Read the text on this label." (hold up any product)<br>
+  4. Hold two objects: "Compare these two."<br>
+  5. Move something out of frame, wait 15s: "What changed since before?"<br>
+  6. "Is there a [object that is NOT present] in view?" (negative test)<br>
+  7. Walk to another room mid-conversation: "Where am I now?"<br>
+  8. Interrupt it mid-answer by talking over it.<br>
+  Note per question: felt live? correct? had-already-seen or needed re-showing?
+</details>
+
+<script type="module">
+import { GoogleGenAI, Modality } from "https://esm.run/@google/genai";
+
+const MODEL = "gemini-3.1-flash-live-preview";
+// editable cost constants ($ per 1M tokens) — update from ai.google.dev/gemini-api/docs/pricing
+const COST = { inputPerM: 3.0, outputPerM: 12.0 };
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  session: null, connected: false, micCtx: null, spkCtx: null,
+  frameTimer: null, framesSent: 0, sessionStart: 0,
+  lastSpeechEnd: 0, awaitingReply: false, turnLatencies: [],
+  tokens: { prompt: 0, response: 0, total: 0 },
+  resumptionHandle: null, goAway: null,
+  playQueue: [], playHead: 0,
+  events: [],
+};
+
+function log(msg, cls = "") {
+  const t = state.sessionStart ? ((performance.now() - state.sessionStart) / 1000).toFixed(1) : "-";
+  $("log").innerHTML += `<div class="${cls}">[${t}s] ${msg}</div>`;
+  $("log").scrollTop = $("log").scrollHeight;
+  state.events.push({ t, msg });
+}
+function tlog(who, text) {
+  $("transcript").innerHTML += `<div><b>${who}:</b> ${text}</div>`;
+  $("transcript").scrollTop = $("transcript").scrollHeight;
+}
+
+function renderMetrics() {
+  const dur = state.sessionStart ? (performance.now() - state.sessionStart) / 1000 : 0;
+  const lat = state.turnLatencies;
+  const med = lat.length ? [...lat].sort((a, b) => a - b)[Math.floor(lat.length / 2)] : 0;
+  const cost = (state.tokens.prompt / 1e6) * COST.inputPerM + (state.tokens.response / 1e6) * COST.outputPerM;
+  $("metrics").innerHTML = `
+    <div class="m"><span>Session</span><span>${dur.toFixed(0)}s</span></div>
+    <div class="m"><span>Frames sent</span><span>${state.framesSent}</span></div>
+    <div class="m"><span>Turns measured</span><span>${lat.length}</span></div>
+    <div class="m"><span>Last turn latency</span><span>${lat.length ? lat[lat.length - 1].toFixed(0) : "-"} ms</span></div>
+    <div class="m"><span>Median turn latency</span><span>${med ? med.toFixed(0) : "-"} ms</span></div>
+    <div class="m"><span>Tokens in/out (cumulative billed)</span><span>${state.tokens.prompt} / ${state.tokens.response}</span></div>
+    <div class="m"><span>Context size (last turn)</span><span>${state.tokens.lastContext ?? "-"}</span></div>
+    <div class="m"><span>Est. cost</span><span>$${cost.toFixed(3)}</span></div>
+    <div class="m"><span>Resumption handle</span><span>${state.resumptionHandle ? "yes" : "no"}</span></div>`;
+}
+setInterval(renderMetrics, 1000);
+
+// ---------- audio capture: mic -> 16 kHz PCM16 base64 ----------
+const workletCode = `
+class PCMProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (ch) this.port.postMessage(ch.slice(0));
+    return true;
+  }
+}
+registerProcessor("pcm-processor", PCMProcessor);`;
+
+async function startMic(stream) {
+  state.micCtx = new AudioContext({ sampleRate: 16000 });
+  const url = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+  await state.micCtx.audioWorklet.addModule(url);
+  const src = state.micCtx.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(state.micCtx, "pcm-processor");
+  src.connect(node);
+  let speaking = false, silentMs = 0, lastPost = performance.now();
+  node.port.onmessage = (e) => {
+    const f32 = e.data;
+    // local VAD for latency measurement
+    let rms = 0;
+    for (let i = 0; i < f32.length; i++) rms += f32[i] * f32[i];
+    rms = Math.sqrt(rms / f32.length);
+    const now = performance.now();
+    const dt = now - lastPost; lastPost = now;
+    if (rms > 0.02) { speaking = true; silentMs = 0; }
+    else if (speaking) {
+      silentMs += dt;
+      if (silentMs > 600) { speaking = false; state.lastSpeechEnd = now - 600; state.awaitingReply = true; }
+    }
+    // f32 -> int16 -> base64
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) i16[i] = Math.max(-32768, Math.min(32767, f32[i] * 32768));
+    const b64 = btoa(String.fromCharCode(...new Uint8Array(i16.buffer)));
+    if (state.connected) {
+      try { state.session.sendRealtimeInput({ audio: { data: b64, mimeType: "audio/pcm;rate=16000" } }); }
+      catch (err) { log("audio send error: " + err.message, "warn"); }
+    }
+  };
+}
+
+// ---------- audio playback: 24 kHz PCM16 chunks ----------
+function playChunk(b64) {
+  if (!state.spkCtx) { state.spkCtx = new AudioContext({ sampleRate: 24000 }); state.playHead = state.spkCtx.currentTime; }
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const i16 = new Int16Array(bytes.buffer);
+  const buf = state.spkCtx.createBuffer(1, i16.length, 24000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+  const src = state.spkCtx.createBufferSource();
+  src.buffer = buf; src.connect(state.spkCtx.destination);
+  state.playHead = Math.max(state.playHead, state.spkCtx.currentTime);
+  src.start(state.playHead);
+  state.playQueue.push(src);
+  state.playHead += buf.duration;
+}
+function flushPlayback() {
+  state.playQueue.forEach((s) => { try { s.stop(); } catch {} });
+  state.playQueue = [];
+  state.playHead = state.spkCtx ? state.spkCtx.currentTime : 0;
+}
+
+// ---------- video frames ----------
+function startFrames(video) {
+  const fps = parseFloat($("fpsSel").value);
+  if (!fps) return;
+  const canvas = document.createElement("canvas");
+  state.frameTimer = setInterval(() => {
+    if (!state.connected || video.videoWidth === 0) return;
+    const longEdge = parseInt($("sizeSel").value);
+    const scale = Math.min(1, longEdge / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    const b64 = canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
+    try {
+      state.session.sendRealtimeInput({ video: { data: b64, mimeType: "image/jpeg" } });
+      state.framesSent++;
+    } catch (err) { log("frame send error: " + err.message, "warn"); }
+  }, 1000 / fps);
+}
+
+// ---------- session ----------
+async function connect() {
+  Object.assign(state, {
+    framesSent: 0, sessionStart: 0, lastSpeechEnd: 0, awaitingReply: false,
+    turnLatencies: [], tokens: { prompt: 0, response: 0, total: 0 },
+    resumptionHandle: null, goAway: null, events: [], lastUsage: null,
+  });
+  $("log").innerHTML = ""; $("transcript").innerHTML = "";
+  $("status").textContent = "getting token…";
+  const resp = await fetch("/api/token", { method: "POST" });
+  if (!resp.ok) { $("status").textContent = "token error"; log(await resp.text(), "warn"); return; }
+  const { token } = await resp.json();
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true },
+    video: { facingMode: "environment" },
+  });
+  $("preview").srcObject = stream;
+
+  $("status").textContent = "connecting…";
+  const ai = new GoogleGenAI({ apiKey: token, httpOptions: { apiVersion: "v1alpha" } });
+  state.session = await ai.live.connect({
+    model: MODEL,
+    config: {
+      responseModalities: [Modality.AUDIO],
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      contextWindowCompression: { slidingWindow: {} },
+      sessionResumption: {},
+      systemInstruction:
+        "You are a live visual assistant seeing through the user's camera. Be brief and conversational. " +
+        "Ground every answer in what you actually see; say so plainly when you are unsure or cannot see something.",
+    },
+    callbacks: {
+      onopen: () => {
+        state.connected = true;
+        state.sessionStart = performance.now();
+        $("status").textContent = "LIVE";
+        $("connectBtn").textContent = "Disconnect";
+        $("connectBtn").classList.add("connected");
+        log("session open, model=" + MODEL);
+        startFrames($("preview"));
+      },
+      onmessage: (msg) => {
+        const sc = msg.serverContent;
+        if (msg.data) { // audio chunk
+          if (state.awaitingReply && state.lastSpeechEnd) {
+            const lat = performance.now() - state.lastSpeechEnd;
+            state.turnLatencies.push(lat);
+            state.awaitingReply = false;
+            log(`turn latency ${lat.toFixed(0)} ms`);
+          }
+          playChunk(msg.data);
+        }
+        if (sc?.inputTranscription?.text) tlog("you", sc.inputTranscription.text);
+        if (sc?.outputTranscription?.text) tlog("ai", sc.outputTranscription.text);
+        if (sc?.interrupted) { flushPlayback(); log("interrupted — playback flushed"); }
+        if (sc?.turnComplete) log("turn complete");
+        if (msg.usageMetadata) state.lastUsage = msg.usageMetadata;
+        if (sc?.turnComplete && state.lastUsage) {
+          // context is re-billed every turn: cumulative billed = sum of per-turn snapshots
+          state.tokens.prompt += state.lastUsage.promptTokenCount ?? 0;
+          state.tokens.response += state.lastUsage.responseTokenCount ?? 0;
+          state.tokens.total += state.lastUsage.totalTokenCount ?? 0;
+          state.tokens.lastContext = state.lastUsage.promptTokenCount ?? 0;
+          state.lastUsage = null;
+        }
+        if (msg.sessionResumptionUpdate?.resumable) {
+          state.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+        }
+        if (msg.goAway) { state.goAway = msg.goAway; log("GoAway: timeLeft=" + JSON.stringify(msg.goAway.timeLeft), "warn"); }
+      },
+      onerror: (e) => log("error: " + (e.message ?? JSON.stringify(e)), "warn"),
+      onclose: (e) => { log("closed: " + (e?.reason ?? ""), "warn"); teardown(); },
+    },
+  });
+  await startMic(stream);
+}
+
+function teardown() {
+  state.connected = false;
+  clearInterval(state.frameTimer);
+  state.micCtx?.close(); state.micCtx = null;
+  ($("preview").srcObject?.getTracks() ?? []).forEach((t) => t.stop());
+  $("preview").srcObject = null;
+  $("status").textContent = "idle";
+  $("connectBtn").textContent = "Connect";
+  $("connectBtn").classList.remove("connected");
+}
+
+$("connectBtn").onclick = async () => {
+  if (state.connected) { state.session?.close(); teardown(); return; }
+  try { await connect(); } catch (e) { log("connect failed: " + e.message, "warn"); $("status").textContent = "failed"; }
+};
+
+$("dlBtn").onclick = () => {
+  const report = {
+    model: MODEL, config: { fps: $("fpsSel").value, size: $("sizeSel").value },
+    durationS: state.sessionStart ? (performance.now() - state.sessionStart) / 1000 : 0,
+    framesSent: state.framesSent, turnLatenciesMs: state.turnLatencies,
+    tokens: state.tokens, costConstants: COST,
+    resumptionHandle: state.resumptionHandle, goAway: state.goAway, events: state.events,
+  };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+  a.download = `spike1-metrics-${Date.now()}.json`;
+  a.click();
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+pipecat-ai[webrtc,google]
+fastapi
+uvicorn[standard]
+loguru
+google-genai

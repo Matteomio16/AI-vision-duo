@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "visionduo",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "app.server"],
+      "port": 8080
+    },
+    {
+      "name": "tutor",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "usecases.tutor.server"],
+      "port": 8091
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Spike 2 — OpenAI Realtime probe</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  h1 { font-size: 1.1rem; margin: 0 0 8px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .col { flex: 1; min-width: 300px; }
+  video { width: 100%; max-width: 480px; border-radius: 8px; background: #000; }
+  button { padding: 10px 16px; font-size: 1rem; border-radius: 8px; border: 0; cursor: pointer; }
+  #connectBtn { background: #27c; color: #fff; font-weight: 600; }
+  #connectBtn.connected { background: #c44; }
+  select { padding: 6px; border-radius: 6px; }
+  #log, #transcript { background: #1c1c1c; border-radius: 8px; padding: 8px; height: 220px; overflow-y: auto; font-size: 0.8rem; white-space: pre-wrap; font-family: monospace; }
+  #metrics { background: #1c1c1c; border-radius: 8px; padding: 8px; font-size: 0.85rem; }
+  .m { display: flex; justify-content: space-between; padding: 1px 0; }
+  .m span:last-child { font-weight: 600; color: #7cf; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 10px; background: #333; }
+  .warn { color: #fa5; }
+  details { margin: 8px 0; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<h1>Spike 2 — OpenAI Realtime probe <span id="status" class="badge">idle</span></h1>
+
+<div class="controls">
+  <button id="connectBtn">Connect</button>
+  <label>Camera: <select id="camSel">
+    <option value="on" selected>on (model snapshots on demand)</option>
+    <option value="off">off (audio only)</option>
+  </select></label>
+  <button id="dlBtn">Download metrics JSON</button>
+</div>
+
+<div class="row">
+  <div class="col">
+    <video id="preview" autoplay muted playsinline></video>
+    <audio id="remote" autoplay></audio>
+    <div id="metrics"></div>
+  </div>
+  <div class="col">
+    <b>Transcript</b>
+    <div id="transcript"></div>
+    <b>Event log</b>
+    <div id="log"></div>
+  </div>
+</div>
+
+<details>
+  <summary>Test script (identical to spike 1 — run once per config)</summary>
+  1. "What am I looking at right now?"<br>
+  2. "How many [objects] can you see?"<br>
+  3. "Read the text on this label."<br>
+  4. Hold two objects: "Compare these two."<br>
+  5. Move something out of frame, wait 15s: "What changed since before?"<br>
+  6. "Is there a [object that is NOT present] in view?" (negative test)<br>
+  7. Walk/pan to another scene mid-conversation: "Where am I now?"<br>
+  8. Interrupt it mid-answer by talking over it.<br>
+  Extra for OpenAI: note the delay between asking a visual question and the answer —
+  this is the snapshot-on-demand architecture being measured.
+</details>
+
+<script>
+const MODEL = "gpt-realtime";
+// editable cost constants ($ per 1M tokens) — check platform.openai.com/pricing
+const COST = { audioInPerM: 32, audioOutPerM: 64, cachedInPerM: 0.4, textInPerM: 4, textOutPerM: 16 };
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  pc: null, dc: null, connected: false, sessionStart: 0,
+  speechStopAt: 0, awaitingReply: false, turnLatencies: [],
+  usage: { in: 0, out: 0, cachedIn: 0, audioIn: 0, audioOut: 0, imageIn: 0, textIn: 0 },
+  responses: 0, events: [], curAssistantLine: null,
+};
+
+function log(msg, cls = "") {
+  const t = state.sessionStart ? ((performance.now() - state.sessionStart) / 1000).toFixed(1) : "-";
+  $("log").innerHTML += `<div class="${cls}">[${t}s] ${msg}</div>`;
+  $("log").scrollTop = $("log").scrollHeight;
+  state.events.push({ t, msg });
+}
+function tlog(who, text) {
+  $("transcript").innerHTML += `<div><b>${who}:</b> ${text}</div>`;
+  $("transcript").scrollTop = $("transcript").scrollHeight;
+}
+
+function estCost() {
+  const u = state.usage;
+  const nonCachedIn = Math.max(0, u.in - u.cachedIn);
+  // rough split: bill audio+image at audio rate, rest at text rate (image realtime pricing undocumented)
+  const audioish = Math.min(nonCachedIn, u.audioIn + u.imageIn);
+  const textish = Math.max(0, nonCachedIn - audioish);
+  return (audioish / 1e6) * COST.audioInPerM + (textish / 1e6) * COST.textInPerM +
+         (u.cachedIn / 1e6) * COST.cachedInPerM +
+         (u.audioOut / 1e6) * COST.audioOutPerM +
+         (Math.max(0, u.out - u.audioOut) / 1e6) * COST.textOutPerM;
+}
+
+function renderMetrics() {
+  const dur = state.sessionStart ? (performance.now() - state.sessionStart) / 1000 : 0;
+  const lat = state.turnLatencies;
+  const med = lat.length ? [...lat].sort((a, b) => a - b)[Math.floor(lat.length / 2)] : 0;
+  $("metrics").innerHTML = `
+    <div class="m"><span>Session</span><span>${dur.toFixed(0)}s</span></div>
+    <div class="m"><span>Responses</span><span>${state.responses}</span></div>
+    <div class="m"><span>Last turn latency</span><span>${lat.length ? lat[lat.length - 1].toFixed(0) : "-"} ms</span></div>
+    <div class="m"><span>Median turn latency</span><span>${med ? med.toFixed(0) : "-"} ms</span></div>
+    <div class="m"><span>Tokens in/out (cumulative)</span><span>${state.usage.in} / ${state.usage.out}</span></div>
+    <div class="m"><span>…of which cached / audio-in / image-in</span><span>${state.usage.cachedIn} / ${state.usage.audioIn} / ${state.usage.imageIn}</span></div>
+    <div class="m"><span>Est. cost</span><span>$${estCost().toFixed(3)}</span></div>`;
+}
+setInterval(renderMetrics, 1000);
+
+function handleEvent(ev) {
+  switch (ev.type) {
+    case "input_audio_buffer.speech_stopped":
+      state.speechStopAt = performance.now();
+      state.awaitingReply = true;
+      break;
+    case "output_audio_buffer.started":
+      if (state.awaitingReply && state.speechStopAt) {
+        const lat = performance.now() - state.speechStopAt;
+        state.turnLatencies.push(lat);
+        state.awaitingReply = false;
+        log(`turn latency ${lat.toFixed(0)} ms`);
+      }
+      break;
+    case "output_audio_buffer.cleared":
+      log("interrupted — output cleared");
+      break;
+    case "conversation.item.input_audio_transcription.completed":
+      tlog("you", ev.transcript ?? "");
+      break;
+    case "response.output_audio_transcript.delta":
+      if (!state.curAssistantLine) {
+        state.curAssistantLine = document.createElement("div");
+        state.curAssistantLine.innerHTML = "<b>ai:</b> ";
+        $("transcript").appendChild(state.curAssistantLine);
+      }
+      state.curAssistantLine.append(ev.delta ?? "");
+      $("transcript").scrollTop = $("transcript").scrollHeight;
+      break;
+    case "response.done": {
+      state.curAssistantLine = null;
+      state.responses++;
+      const u = ev.response?.usage;
+      if (u) {
+        state.usage.in += u.input_tokens ?? 0;
+        state.usage.out += u.output_tokens ?? 0;
+        state.usage.cachedIn += u.input_token_details?.cached_tokens ?? 0;
+        state.usage.audioIn += u.input_token_details?.audio_tokens ?? 0;
+        state.usage.imageIn += u.input_token_details?.image_tokens ?? 0;
+        state.usage.textIn += u.input_token_details?.text_tokens ?? 0;
+      }
+      log("response done");
+      break;
+    }
+    case "error":
+      log("error: " + JSON.stringify(ev.error ?? ev), "warn");
+      break;
+    default:
+      if (ev.type?.startsWith("session.")) log(ev.type);
+  }
+}
+
+async function connect() {
+  $("status").textContent = "getting secret…";
+  const resp = await fetch("/api/secret", { method: "POST" });
+  if (!resp.ok) { $("status").textContent = "secret error"; log(await resp.text(), "warn"); return; }
+  const { secret } = await resp.json();
+
+  const wantCam = $("camSel").value === "on";
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true },
+    video: wantCam ? { facingMode: "environment", frameRate: { ideal: 1, max: 2 } } : false,
+  });
+  if (wantCam) $("preview").srcObject = stream;
+
+  $("status").textContent = "connecting…";
+  const pc = new RTCPeerConnection();
+  state.pc = pc;
+  pc.ontrack = (e) => { $("remote").srcObject = e.streams[0]; };
+  stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+
+  const dc = pc.createDataChannel("oai-events");
+  state.dc = dc;
+  dc.onmessage = (e) => { try { handleEvent(JSON.parse(e.data)); } catch {} };
+  dc.onopen = () => {
+    state.connected = true;
+    state.sessionStart = performance.now();
+    $("status").textContent = "LIVE";
+    $("connectBtn").textContent = "Disconnect";
+    $("connectBtn").classList.add("connected");
+    log("data channel open, model=" + MODEL + ", camera=" + (wantCam ? "on" : "off"));
+    dc.send(JSON.stringify({
+      type: "session.update",
+      session: {
+        type: "realtime",
+        instructions:
+          "You are a live visual assistant seeing through the user's camera. Be brief and conversational. " +
+          "Ground every answer in what you actually see; say so plainly when you are unsure or cannot see something. " +
+          (wantCam ? "The camera is ON — look whenever a question concerns the scene."
+                   : "IMPORTANT: the camera is OFF in this session. You cannot see anything; say so if asked."),
+        audio: { input: { transcription: { model: "whisper-1" } } },
+      },
+    }));
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const sdpResp = await fetch("https://api.openai.com/v1/realtime/calls?model=" + MODEL, {
+    method: "POST",
+    body: offer.sdp,
+    headers: { Authorization: "Bearer " + secret, "Content-Type": "application/sdp" },
+  });
+  if (!sdpResp.ok) { log("SDP exchange failed: " + (await sdpResp.text()), "warn"); $("status").textContent = "failed"; return; }
+  await pc.setRemoteDescription({ type: "answer", sdp: await sdpResp.text() });
+}
+
+function teardown() {
+  state.connected = false;
+  state.dc?.close(); state.pc?.close();
+  ($("preview").srcObject?.getTracks() ?? []).forEach((t) => t.stop());
+  ($("remote").srcObject?.getTracks() ?? []).forEach((t) => t.stop());
+  $("preview").srcObject = null; $("remote").srcObject = null;
+  $("status").textContent = "idle";
+  $("connectBtn").textContent = "Connect";
+  $("connectBtn").classList.remove("connected");
+}
+
+$("connectBtn").onclick = async () => {
+  if (state.connected) { teardown(); return; }
+  Object.assign(state, {
+    sessionStart: 0, speechStopAt: 0, awaitingReply: false, turnLatencies: [],
+    usage: { in: 0, out: 0, cachedIn: 0, audioIn: 0, audioOut: 0, imageIn: 0, textIn: 0 },
+    responses: 0, events: [], curAssistantLine: null,
+  });
+  $("log").innerHTML = ""; $("transcript").innerHTML = "";
+  try { await connect(); } catch (e) { log("connect failed: " + e.message, "warn"); $("status").textContent = "failed"; }
+};
+
+$("dlBtn").onclick = () => {
+  const report = {
+    model: MODEL, config: { camera: $("camSel").value },
+    durationS: state.sessionStart ? (performance.now() - state.sessionStart) / 1000 : 0,
+    turnLatenciesMs: state.turnLatencies, usage: state.usage, responses: state.responses,
+    costConstants: COST, estCost: estCost(), events: state.events,
+  };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+  a.download = `spike2-metrics-${Date.now()}.json`;
+  a.click();
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#1a1423">
+<title>VisionTutor — Deutsch</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<video id="preview" autoplay muted playsinline></video>
+<audio id="botAudio" autoplay></audio>
+
+<div id="topbar">
+  <span id="brand">VisionTutor <span id="flag">Deutsch</span></span>
+  <span>
+    <span id="lvlChip" class="badge" hidden></span>
+    <span id="status" class="badge">idle</span>
+  </span>
+</div>
+
+<div id="levelPick">
+  <p>Show Lena your world — she teaches you the German for it.</p>
+  <div id="levels">
+    <button class="lvl" data-level="A1">A1<small>first words</small></button>
+    <button class="lvl selected" data-level="A2">A2<small>beginner</small></button>
+    <button class="lvl" data-level="B1">B1<small>conversational</small></button>
+  </div>
+</div>
+
+<div id="chat"></div>
+
+<div id="disclaimer">Research prototype — conversations are recorded locally for your review.</div>
+
+<div id="controls">
+  <button id="micBtn" class="ctl" disabled>MIC</button>
+  <button id="connectBtn" class="ctl primary">Start lesson</button>
+  <button id="camBtn" class="ctl" disabled>CAM</button>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

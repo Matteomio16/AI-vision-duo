@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+.env
+spikes/*/.env
+
+data/*.db
+data/*.db-*
+
+.DS_Store

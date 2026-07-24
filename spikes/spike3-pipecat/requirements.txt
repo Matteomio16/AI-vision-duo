@@ -1,0 +1,4 @@
+pipecat-ai[webrtc,google]
+pipecat-ai-prebuilt
+python-dotenv
+loguru
