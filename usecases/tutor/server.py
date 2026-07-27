@@ -18,7 +18,6 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequestHandler,
 )
 
-from app import memory
 from app.bot import run_bot
 from usecases.tutor.prompt import tutor_greeting, tutor_instruction
 
@@ -31,7 +30,6 @@ state = {"level": "A2"}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    memory.init_db()
     yield
     await request_handler.close()
 

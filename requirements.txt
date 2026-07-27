@@ -3,3 +3,8 @@ fastapi
 uvicorn[standard]
 loguru
 google-genai
+
+# Optional. Only needed for backend="openai":
+#   pip install "pipecat-ai[openai]"
+# Optional. Only needed to run tests:
+#   pip install pytest

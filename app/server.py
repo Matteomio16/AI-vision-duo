@@ -19,10 +19,8 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequestHandler,
 )
 
-from pipecat.transcriptions.language import Language
-
-from app import config, memory
-from app.bot import run_bot
+from app import config
+from app.bot import run_bot, store
 
 CLIENT_DIR = Path(__file__).parent.parent / "client"
 
@@ -31,7 +29,6 @@ request_handler = SmallWebRTCRequestHandler()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    memory.init_db()
     if not config.GEMINI_API_KEY:
         logger.error("GEMINI_API_KEY not set — put it in .env at the project root")
     yield
@@ -52,7 +49,7 @@ async def offer(request: Request):
     )
 
     async def on_connection(connection):
-        asyncio.create_task(run_bot(connection, language=Language.EN))
+        asyncio.create_task(run_bot(connection, language="en"))
 
     return await request_handler.handle_web_request(webrtc_request, on_connection)
 
@@ -77,29 +74,14 @@ async def offer_patch(request: Request):
 
 @app.get("/api/sessions")
 def list_sessions():
-    import sqlite3
-
-    with sqlite3.connect(config.DB_PATH) as c:
-        rows = c.execute(
-            "SELECT id, started_at, ended_at, summary FROM sessions ORDER BY id DESC LIMIT 50"
-        ).fetchall()
-    return [
-        {"id": r[0], "started_at": r[1], "ended_at": r[2], "summary": r[3]} for r in rows
-    ]
+    return store.list_sessions()
 
 
 @app.get("/api/sessions/{session_id}")
 def session_detail(session_id: int):
-    import sqlite3
-
-    with sqlite3.connect(config.DB_PATH) as c:
-        events = c.execute(
-            "SELECT ts, kind, role, text FROM events WHERE session_id = ? ORDER BY ts",
-            (session_id,),
-        ).fetchall()
     return {
-        "events": [{"ts": e[0], "kind": e[1], "role": e[2], "text": e[3]} for e in events],
-        "stats": memory.get_session_stats(session_id),
+        "events": store.get_events(session_id),
+        "stats": store.get_session_stats(session_id),
     }
 
 

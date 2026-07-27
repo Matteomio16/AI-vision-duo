@@ -20,15 +20,9 @@ def load_env_file():
 load_env_file()
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 
-LIVE_MODEL = "models/gemini-3.1-flash-live-preview"
-SUMMARY_MODEL = "gemini-flash-latest"
-VOICE = "Charon"
-TARGET_FPS = 0.75
-BURST_FPS = 1.5
-BURST_DURATION_S = 8.0
-MOTION_THRESHOLD = 16.0
-CAMERA_OFF_AFTER_S = 4.0
+BACKEND = os.environ.get("VISION_BACKEND", "gemini")
 HOST = "0.0.0.0"
 PORT = 8080
 
