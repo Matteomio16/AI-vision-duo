@@ -1,0 +1,9 @@
+{
+  "name": "Vision Duo — Reonic Site Visit Copilot",
+  "short_name": "Vision Duo",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "orientation": "portrait"
+}

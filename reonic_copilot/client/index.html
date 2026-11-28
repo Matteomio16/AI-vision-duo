@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.json">
+<title>Vision Duo — Reonic Site Visit Copilot</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<video id="preview" autoplay muted playsinline></video>
+<audio id="botAudio" autoplay></audio>
+
+<div id="topbar">
+  <div class="brand-wrap">
+    <span id="brand">Vision Duo</span>
+    <span id="status" class="badge">idle</span>
+  </div>
+  <div class="top-actions">
+    <select id="modeSelect" class="pill-select" aria-label="Copilot Mode">
+      <option value="consultant">Consultant</option>
+      <option value="homeowner">Homeowner</option>
+    </select>
+    <button id="drawerBtn" class="pill-btn" type="button">
+      <span id="progressText">0/7 req · 0 photos</span>
+      <span id="hazardBadge" class="hazard-pill hidden">0 flags</span>
+    </button>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<div id="transcript"></div>
+
+<div id="controls">
+  <button id="micBtn" class="ctl" disabled title="Mute / Unmute">MIC</button>
+  <button id="flipBtn" class="ctl" disabled title="Flip Camera">FLIP</button>
+  <button id="connectBtn" class="ctl primary">Start</button>
+  <button id="snapBtn" class="ctl snap" disabled title="Snap Evidence Photo">SNAP</button>
+  <label id="uploadLabel" class="ctl" title="Fallback Static Photo Upload">
+    UP
+    <input id="uploadInput" type="file" accept="image/*" capture="environment" hidden>
+  </label>
+</div>
+
+<aside id="drawer" class="drawer hidden" aria-label="Visit Evidence & Checklist">
+  <div class="drawer-header">
+    <div>
+      <h2>Live Visit Evidence</h2>
+      <div id="sessionMeta" class="muted">No active session</div>
+    </div>
+    <button id="closeDrawerBtn" class="icon-close" type="button">✕</button>
+  </div>
+
+  <div class="drawer-body">
+    <section>
+      <h3>Flags & Hazards</h3>
+      <div id="flagsList" class="card-list"><p class="muted">None flagged yet.</p></div>
+    </section>
+
+    <section>
+      <h3>Captured Photos</h3>
+      <div id="photosGrid" class="photo-grid"><p class="muted">No photos captured yet.</p></div>
+    </section>
+
+    <section>
+      <h3>Live Checklist Observations</h3>
+      <div id="obsList" class="card-list"><p class="muted">No observations logged yet.</p></div>
+    </section>
+
+    <section>
+      <h3>Still Missing (Required)</h3>
+      <div id="missingList" class="card-list"><p class="muted">Start a walkthrough to track checklist items.</p></div>
+    </section>
+  </div>
+
+  <div class="drawer-footer">
+    <button id="exportBtn" class="export-btn" type="button" disabled>Synthesize &amp; Copy Reonic Bundle</button>
+  </div>
+</aside>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

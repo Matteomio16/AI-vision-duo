@@ -1,24 +1,31 @@
-"""Live camera AI assistants, without the parts that took a month to get right.
+"""Live camera AI assistants tailored for Reonic Site Visit Copilot.
 
-    from core import VisionConfig, run_vision_session
-
-    config = VisionConfig(api_key=os.environ["GEMINI_API_KEY"])
-    await run_vision_session(webrtc_connection, config)
-
-See docs/quickstart.md for a full server, and docs/gotchas.md for why the
-defaults are what they are.
+Built on VisionDuo's proven live-vision core (adaptive frame gating, camera-state
+honesty, dual-VAD tuning, scoped memory) and extended with:
+- Pure-NumPy frame sharpness / blur scoring and best-frame buffering
+- On-demand & Gemini-tool-triggered evidence photo capture (JPEG + metadata)
+- Native Gemini Live function calling support
+- Structured artifact, observation, and hazard persistence in SQLite
 """
 
 from core.config import DEFAULT_SYSTEM_INSTRUCTION, VisionConfig
 from core.memory import SessionStore
-from core.processors import SessionLogger, VideoGate
-from core.session import run_vision_session
+from core.processors import (
+    CapturedPhoto,
+    SessionLogger,
+    VideoGate,
+    compute_sharpness,
+)
+from core.session import LiveSessionHandle, run_vision_session
 
 __all__ = [
+    "CapturedPhoto",
     "DEFAULT_SYSTEM_INSTRUCTION",
+    "LiveSessionHandle",
     "SessionLogger",
     "SessionStore",
     "VideoGate",
     "VisionConfig",
+    "compute_sharpness",
     "run_vision_session",
 ]

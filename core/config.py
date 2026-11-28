@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 DEFAULT_SYSTEM_INSTRUCTION = """You are a live visual assistant seeing through the user's camera, like being on a video call with them.
 Rules:
@@ -23,6 +24,15 @@ class VisionConfig:
     voice: str | None = None
     language: str | None = None
 
+    # Gemini Live visual fidelity: "HIGH", "MEDIUM", or "LOW".
+    # HIGH is recommended for reading meter cabinets, fuse labels, and roof materials.
+    media_resolution: str = "HIGH"
+
+    # Optional Gemini Live function calling tools (ToolsSchema or list[FunctionSchema])
+    # and handler map {tool_name: async_handler(params)}.
+    tools: Any = None
+    tool_handlers: dict[str, Callable] = field(default_factory=dict)
+
     # Frame gating. Sending every camera frame to a live model is the single
     # biggest cost mistake; sending too few makes the model answer about a
     # stale scene. These throttle to a baseline and burst on change.
@@ -30,6 +40,13 @@ class VisionConfig:
     burst_fps: float = 1.5
     burst_duration_s: float = 8.0
     motion_threshold: float = 16.0
+
+    # Frame quality & evidence photo capture.
+    # Laplacian variance below `blur_threshold` marks a captured frame as blurry
+    # so the live copilot can immediately coach the consultant to retake it.
+    blur_threshold: float = 65.0
+    sharp_window_s: float = 3.0
+    jpeg_quality: int = 88
 
     # How long without a frame before the model is told it has gone blind.
     camera_off_after_s: float = 4.0

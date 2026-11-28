@@ -1,4 +1,6 @@
-from typing import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
 
 from loguru import logger
 
@@ -24,6 +26,17 @@ RECALL_GREETING = (
 )
 
 
+@dataclass
+class LiveSessionHandle:
+    """Live control handle exposed to the server and Gemini Live tools."""
+
+    session_id: int | None
+    gate: VideoGate
+    context: LLMContext
+    task: PipelineTask
+    store: SessionStore | None
+
+
 def get_backend(backend: str | Callable) -> Callable:
     if callable(backend):
         return backend
@@ -44,18 +57,22 @@ async def run_vision_session(
     store: SessionStore | None = None,
     memory_scope: str = "default",
     greeting: str | None = None,
+    capture_dir: str | Path | None = None,
+    session_id: int | None = None,
+    bind_tools: Callable[[LiveSessionHandle], tuple[Any, dict[str, Callable]]] | None = None,
+    on_session_ready: Callable[[LiveSessionHandle], Any] | None = None,
+    on_session_end: Callable[[int | None, SessionStore | None], Any] | None = None,
 ):
     """Run one live camera+voice session until the client disconnects.
 
-    `webrtc_connection` is a pipecat SmallWebRTC connection, normally handed to
-    you by SmallWebRTCRequestHandler in your web server. See docs/quickstart.md.
-
-    Pass `store=None` for a stateless assistant. With a store, each session is
-    summarized on disconnect and the last summary for `memory_scope` is loaded
-    as context at the start of the next one.
+    `bind_tools`, if provided, receives the `LiveSessionHandle` (with live
+    `VideoGate` and `SessionStore`) before the LLM is created and returns
+    `(tools_schema, tool_handlers)` so Gemini Live tools can capture frames and
+    log checklist observations/hazards in real time.
     """
     create_llm = get_backend(backend)
-    session_id = store.start_session(memory_scope) if store else None
+    if session_id is None and store is not None:
+        session_id = store.start_session(memory_scope)
     logger.info(f"session {session_id}: starting (backend={backend}, scope={memory_scope})")
 
     transport = SmallWebRTCTransport(
@@ -71,26 +88,45 @@ async def run_vision_session(
         ),
     )
 
-    llm = create_llm(config)
-
     context = LLMContext()
     last_summary = store.get_last_summary(memory_scope) if store else None
     if last_summary:
         context.add_message(
             {
                 "role": "user",
-                "content": "[system note: context from your previous session with this user: "
+                "content": "[system note: context from your previous visit at this property: "
                 + last_summary
                 + "]",
             }
         )
 
-    aggregators = LLMContextAggregatorPair(context)
-    gate = VideoGate(context, config, store=store, session_id=session_id)
+    gate = VideoGate(
+        context,
+        config,
+        store=store,
+        session_id=session_id,
+        capture_dir=capture_dir,
+    )
     rtvi = RTVIProcessor()
 
+    # Create a temporary handle so bind_tools can capture live frames via `gate`.
+    handle = LiveSessionHandle(
+        session_id=session_id,
+        gate=gate,
+        context=context,
+        task=None,  # type: ignore[arg-type]
+        store=store,
+    )
+    if bind_tools is not None:
+        tools_schema, tool_handlers = bind_tools(handle)
+        config.tools = tools_schema
+        config.tool_handlers = tool_handlers
+
+    llm = create_llm(config)
+    aggregators = LLMContextAggregatorPair(context)
+
     processors = [transport.input(), rtvi, gate, aggregators.user(), llm]
-    if store:
+    if store and session_id is not None:
         processors.append(SessionLogger(store, session_id))
     processors += [transport.output(), aggregators.assistant()]
 
@@ -99,13 +135,14 @@ async def run_vision_session(
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         observers=[RTVIObserver(rtvi)],
     )
+    handle.task = task
+
+    if on_session_ready is not None:
+        on_session_ready(handle)
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info(f"session {session_id}: client connected")
-        # Without these two calls the browser's video track is negotiated but
-        # never subscribed to, so frames never reach the model and it insists
-        # it cannot see anything. "screenVideo" covers screen sharing.
         await transport.capture_participant_video("camera")
         await transport.capture_participant_video("screenVideo")
         greet = greeting or DEFAULT_GREETING
@@ -116,13 +153,20 @@ async def run_vision_session(
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
-        stats = store.get_session_stats(session_id) if store else {}
+        stats = store.get_session_stats(session_id) if (store and session_id is not None) else {}
         logger.info(
             f"session {session_id}: disconnected. gate seen={gate.seen} passed={gate.passed} "
-            f"usage={stats}"
+            f"captures={gate.captures} usage={stats}"
         )
-        if store:
+        if store and session_id is not None:
             store.end_session(session_id)
+        if on_session_end is not None:
+            try:
+                res = on_session_end(session_id, store)
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception as e:
+                logger.warning(f"session {session_id}: on_session_end failed: {e}")
         await task.cancel()
 
     runner = PipelineRunner(handle_sigint=False)

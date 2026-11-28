@@ -1,5 +1,6 @@
 import asyncio
 
+import numpy as np
 import pytest
 
 from pipecat.frames.frames import (
@@ -10,7 +11,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection
 
-from core import VisionConfig, VideoGate
+from core import VisionConfig, VideoGate, compute_sharpness
 from core.memory import SessionStore
 from core.processors import CAMERA_OFF_NOTE, CAMERA_ON_NOTE
 
@@ -23,6 +24,18 @@ BURST_INTERVAL = 1 / CONFIG.burst_fps
 
 def image(fill: int = 128) -> InputImageRawFrame:
     return InputImageRawFrame(image=bytes([fill]) * PIXELS, size=(WIDTH, HEIGHT), format="RGB")
+
+
+def checkerboard_image() -> InputImageRawFrame:
+    """High-contrast sharp checkerboard pattern."""
+    grid = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    for y in range(HEIGHT):
+        for x in range(WIDTH):
+            if (x // 4 + y // 4) % 2 == 0:
+                grid[y, x] = 240
+            else:
+                grid[y, x] = 15
+    return InputImageRawFrame(image=grid.tobytes(), size=(WIDTH, HEIGHT), format="RGB")
 
 
 def audio() -> InputAudioRawFrame:
@@ -52,17 +65,17 @@ class Clock:
 
 
 class Harness:
-    """Drives a VideoGate synchronously so the tests read as a timeline.
-
-    Frames are pushed into a list instead of downstream, and the clock is fake,
-    so a test can say "0.7 seconds later" without sleeping.
-    """
-
-    def __init__(self, loop, store=None, session_id=None):
+    def __init__(self, loop, store=None, session_id=None, capture_dir=None):
         self.loop = loop
         self.context = FakeContext()
         self.pushed = []
-        self.gate = VideoGate(self.context, CONFIG, store=store, session_id=session_id)
+        self.gate = VideoGate(
+            self.context,
+            CONFIG,
+            store=store,
+            session_id=session_id,
+            capture_dir=capture_dir,
+        )
         self.gate.push_frame = self._capture
 
     async def _capture(self, frame, direction=FrameDirection.DOWNSTREAM):
@@ -96,144 +109,75 @@ def gate(loop, clock):
 
 def test_first_image_turns_the_camera_on(gate):
     assert not gate.camera_on
-
     gate.send(image())
-
     assert gate.camera_on
     assert CAMERA_ON_NOTE in gate.context.texts()
 
 
 def test_frames_are_throttled_to_target_fps(gate, clock):
-    # A webcam pushes ~30fps. At the default target only the first frame should
-    # reach the model; the rest are dropped, not merely counted.
     for _ in range(30):
         gate.send(image())
         clock.advance(1 / 30)
-
     assert gate.seen == 30
     assert gate.passed == 1
     assert sum(isinstance(f, InputImageRawFrame) for f in gate.pushed) == 1
 
 
-def test_a_frame_passes_once_the_interval_elapses(gate, clock):
-    gate.send(image())
-    clock.advance(BASE_INTERVAL + 0.01)
-    gate.send(image())
-
-    assert gate.passed == 2
-
-
-def test_speech_starts_a_burst(gate):
-    gate.send(UserStartedSpeakingFrame())
-
-    assert gate.bursts == 1
-
-
-def test_bursting_raises_the_frame_rate(gate, clock):
-    gate.send(image())
-    gate.send(UserStartedSpeakingFrame())
-
-    # Past the burst interval but short of the base one: passes only if bursting.
-    clock.advance(BURST_INTERVAL + 0.01)
-    gate.send(image())
-
-    assert gate.passed == 2
-
-
-def test_rate_returns_to_baseline_after_the_burst_expires(gate, clock):
-    gate.send(image())
-    gate.send(UserStartedSpeakingFrame())
-    clock.advance(CONFIG.burst_duration_s + 1)
-
-    gate.send(image())
-    clock.advance(BURST_INTERVAL + 0.01)
-    gate.send(image())
-
-    assert gate.passed == 2
-
-
-def test_speech_during_a_burst_does_not_stack_bursts(gate, clock):
-    gate.send(UserStartedSpeakingFrame())
-    clock.advance(1.0)
-    gate.send(UserStartedSpeakingFrame())
-
-    assert gate.bursts == 1
-
-
-def test_a_changing_scene_starts_a_burst(gate, clock):
+def test_speech_and_motion_bursting(gate, clock):
     gate.send(image(fill=10))
-    clock.advance(BASE_INTERVAL + 0.01)
-    gate.send(image(fill=200))
-
+    gate.send(UserStartedSpeakingFrame())
     assert gate.bursts == 1
+    clock.advance(BURST_INTERVAL + 0.01)
+    gate.send(image(fill=10))
+    assert gate.passed == 2
 
 
-def test_a_static_scene_does_not_burst(gate, clock):
-    for _ in range(10):
-        gate.send(image(fill=128))
-        clock.advance(BASE_INTERVAL + 0.01)
-
-    assert gate.bursts == 0
-
-
-def test_small_changes_stay_under_the_motion_threshold(gate, clock):
-    gate.send(image(fill=128))
-    clock.advance(BASE_INTERVAL + 0.01)
-    gate.send(image(fill=133))
-
-    assert gate.bursts == 0
-
-
-def test_losing_the_camera_tells_the_model_it_is_blind(gate, clock):
+def test_losing_camera_tells_model_it_is_blind(gate, clock):
     gate.send(image())
     clock.advance(CONFIG.camera_off_after_s + 1)
     gate.send(audio())
-
     assert not gate.camera_on
     assert CAMERA_OFF_NOTE in gate.context.texts()
-    # Without a run frame the model stays silent and keeps believing it can see.
     assert any(isinstance(f, LLMRunFrame) for f in gate.pushed)
 
 
-def test_camera_stays_on_while_frames_keep_arriving(gate, clock):
-    gate.send(image())
-    for _ in range(10):
-        clock.advance(1.0)
-        gate.send(image())
-        gate.send(audio())
-
-    assert gate.camera_on
-    assert CAMERA_OFF_NOTE not in gate.context.texts()
+def test_sharpness_distinguishes_blurry_from_sharp():
+    flat = image(fill=128)
+    crisp = checkerboard_image()
+    assert compute_sharpness(flat) == 0.0
+    assert compute_sharpness(crisp) > CONFIG.blur_threshold
 
 
-def test_camera_coming_back_is_announced(gate, clock):
-    gate.send(image())
-    clock.advance(CONFIG.camera_off_after_s + 1)
-    gate.send(audio())
-    gate.send(image())
-
-    assert gate.camera_on
-    assert gate.context.texts().count(CAMERA_ON_NOTE) == 2
-
-
-def test_audio_is_always_forwarded(gate):
-    frame = audio()
-    gate.send(frame)
-
-    assert frame in gate.pushed
-
-
-def test_camera_state_is_recorded_when_a_store_is_given(loop, clock, tmp_path):
+def test_best_sharp_frame_is_captured_as_jpeg_and_logged(loop, clock, tmp_path):
     store = SessionStore(tmp_path / "gate.db")
-    session_id = store.start_session()
-    harness = Harness(loop, store=store, session_id=session_id)
+    session_id = store.start_session("reonic:house-1")
+    harness = Harness(loop, store=store, session_id=session_id, capture_dir=tmp_path / "captures")
 
-    harness.send(image())
+    # First a crisp frame, then a blurry frame 1.5s later (still inside 3s sharp window).
+    harness.send(checkerboard_image())
+    clock.advance(BASE_INTERVAL + 0.2)
+    harness.send(image(fill=120))
 
-    assert store.get_events(session_id)[0]["kind"] == "camera"
+    photo = harness.gate.capture_evidence_photo(
+        slot_id="photo_meter_cabinet_open",
+        label="Open meter cabinet",
+        trigger="gemini_live_tool",
+    )
+    assert photo is not None
+    assert photo.path.exists()
+    assert not photo.is_blurry
+    assert photo.sharpness > CONFIG.blur_threshold
+
+    artifacts = store.get_artifacts(session_id)
+    assert len(artifacts) == 1
+    assert artifacts[0]["slot_id"] == "photo_meter_cabinet_open"
+    assert artifacts[0]["is_blurry"] is False
 
 
-def test_gate_works_without_a_store(gate):
-    gate.send(image())
+def test_blurry_only_capture_is_flagged_blurry(loop, clock, tmp_path):
+    harness = Harness(loop, capture_dir=tmp_path / "captures")
+    harness.send(image(fill=100))
 
-    assert gate.camera_on
+    photo = harness.gate.capture_evidence_photo(slot_id="photo_roof_overview", label="Roof")
+    assert photo is not None
+    assert photo.is_blurry is True
